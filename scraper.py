@@ -1,14 +1,54 @@
 import asyncio
 import sqlite3
-import os
-import pandas as pd
+import requests
+import json
 from playwright.async_api import async_playwright
-from geopy.distance import geodesic
 
 DB_NAME = 'job_tracker.db'
-HOME_COORDS = (12.9382, 77.7404)
 
-def setup_db():
+def analyze_role_with_ai(title):
+    url = 'http://localhost:11434/api/generate'
+    prompt = f"Given the job title '{title}', provide a 1-sentence brand vibe and 2 concise resume bullet points. Format: 'Vibe: [sentence]. Bullets: [bullet 1]. [bullet 2].'"
+    payload = {
+        "model": "llama3", 
+        "prompt": prompt,
+        "stream": False
+    }
+    headers = {"Content-Type": "application/json"}
+    
+    try:
+        response = requests.post(url, headers=headers, json=payload, timeout=60)
+        response.raise_for_status() 
+        data = response.json()
+        
+        if 'response' in data:
+            ai_text = data['response'].strip()
+            vibe = "No specific vibe found."
+            bullets = "No specific bullets found."
+
+            if "Vibe:" in ai_text and "Bullets:" in ai_text:
+                parts = ai_text.split("Bullets:", 1)
+                vibe_part = parts[0].replace("Vibe:", "").strip()
+                bullets_part = parts[1].strip()
+
+                vibe = vibe_part
+                bullets = bullets_part
+            else:
+                vibe = f"Raw AI text: {ai_text}"
+                bullets = "Could not parse specific bullets."
+            
+            return vibe, bullets
+        else:
+            print(f"Error: 'response' key not found in AI output: {data}")
+            return "AI analysis failed: No 'response' key.", "AI analysis failed: No 'response' key."
+    except requests.exceptions.RequestException as e:
+        print(f"Error communicating with Ollama: {e}")
+        return f"AI analysis failed: {e}", f"AI analysis failed: {e}"
+    except json.JSONDecodeError as e:
+        print(f"Error decoding JSON from Ollama: {e}. Response text: {response.text if 'response' in locals() else 'N/A'}")
+        return f"AI analysis failed: JSON error {e}", f"AI analysis failed: JSON error {e}"
+
+async def run_scraper():
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
     cursor.execute('''
@@ -16,49 +56,49 @@ def setup_db():
             id INTEGER PRIMARY KEY,
             title TEXT,
             company TEXT,
-            distance_km REAL,
+            distance TEXT,
             vibe TEXT,
-            resume_bullets TEXT,
+            bullets TEXT,
             status TEXT
         )
     ''')
     conn.commit()
-    return conn, cursor
 
-def analyze_role(title):
-    # Mock analysis based on title
-    if "data" in title.lower() or "engineer" in title.lower():
-        return ("High-end minimalist aesthetic.", "- Highlighted fast-paced sales\n- Emphasized visual merchandising")
-    else:
-        return ("Standard corporate environment.", "- Developed key client relationships\n- Managed project timelines efficiently")
-
-async def run_scraper():
-    conn, cursor = setup_db()
-    
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         page = await browser.new_page()
-        await page.goto('https://news.ycombinator.com/jobs')
-
-        job_titles = await page.locator('.titleline > a').all_inner_texts()
         
-        # Take only the top 3 jobs as per task
-        for i, title in enumerate(job_titles[:3]):
-            company = "Y Combinator" # Mock company
-            mock_distance_km = 12.5 # Mock distance
-            vibe, resume_bullets = analyze_role(title)
-            status = 'PENDING'
+        await page.goto("https://in.indeed.com/jobs?q=retail+store+marketing&l=Bengaluru", wait_until='domcontentloaded')
+        
+        await page.wait_for_selector('.jobTitle', timeout=30000)
+        
+        job_titles_elements = await page.locator('.jobTitle').all()
+        
+        jobs_to_process = []
+        for i, element in enumerate(job_titles_elements):
+            if i >= 3: 
+                break
+            title = await element.text_content()
+            jobs_to_process.append(title.strip())
 
-            cursor.execute('''
-                INSERT INTO jobs (title, company, distance_km, vibe, resume_bullets, status)
-                VALUES (?, ?, ?, ?, ?, ?)
-            ''', (title, company, mock_distance_km, vibe, resume_bullets, status))
+        for title in jobs_to_process:
+            print(f"Analyzing job title: {title}")
+            vibe, bullets = analyze_role_with_ai(title)
             
-        conn.commit()
+            # Placeholder values for company and distance as they are not scraped in this version
+            company = "Zara/H&M Mock"
+            distance = "N/A" 
+            status = "PENDING"
+            
+            cursor.execute('''
+                INSERT INTO jobs (title, company, distance, vibe, bullets, status)
+                VALUES (?, ?, ?, ?, ?, ?)
+            ''', (title, company, distance, vibe, bullets, status))
+            conn.commit()
+            print(f"Inserted: {title} | Vibe: {vibe} | Bullets: {bullets[:50]}...")
+
         await browser.close()
-    
     conn.close()
-    print("DATA ACQUISITION PIPELINE COMPLETE")
 
 if __name__ == '__main__':
     asyncio.run(run_scraper())
